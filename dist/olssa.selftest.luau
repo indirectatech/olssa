@@ -4264,6 +4264,39 @@ return function(O)
 			return tb
 		end
 	end)
+	-- frame *functions* (not just sources) must line up inside callbacks
+	-- that C functions run: a hidden wrapper shifts every level by one
+	diff("frame identity inside C callbacks", function()
+		return function()
+			local out = {}
+			local function outer()
+				string.gsub("x", "x", function()
+					out[1] = debug.info(2, "f") == string.gsub
+					out[2] = debug.info(3, "f") == outer
+				end)
+				pcall(function()
+					out[3] = debug.info(2, "f") == pcall
+					out[4] = debug.info(3, "f") == outer
+				end)
+				table.sort({ 2, 1, 3 }, function(a, b)
+					out[5] = debug.info(2, "f") == table.sort
+					return a < b
+				end)
+				local function probe()
+					return debug.info(1, "f")
+				end
+				out[6] = probe() == probe
+				coroutine.wrap(function()
+					out[7] = debug.info(1, "f") ~= nil and debug.info(2, "f") == nil
+				end)()
+			end
+			outer()
+			for i = 1, 7 do
+				out[i] = tostring(out[i])
+			end
+			return table.concat(out, ",")
+		end
+	end)
 	diff("stack inside xpcall handler", function()
 		return function()
 			return xpcall(function()
