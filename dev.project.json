@@ -1,0 +1,19 @@
+{
+	"name": "OLSSA Dev",
+	"tree": {
+		"$className": "DataModel",
+		"ServerStorage": {
+			"$className": "ServerStorage",
+			"$ignoreUnknownInstances": true,
+			"OLSSA_Dev": {
+				"$className": "Folder",
+				"SelfTest": {
+					"$path": "dist/olssa.selftest.luau"
+				},
+				"Main": {
+					"$path": "dist/olssa.luau"
+				}
+			}
+		}
+	}
+}

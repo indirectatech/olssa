@@ -1,12 +1,19 @@
 {
-    "name": "OLSSA by Indirecta",
-    "globIgnorePaths": ["**/*.spec.lua"],
-    "tree": {
-      "$className": "DataModel",
-  
-      "ServerScriptService": {
-        "$className": "ServerScriptService",
-        "$path": "src"
-      }
-    }
-  }
+	"name": "OLSSA",
+	"tree": {
+		"$className": "DataModel",
+		"ServerStorage": {
+			"$className": "ServerStorage",
+			"$ignoreUnknownInstances": true,
+			"OLSSA": {
+				"$className": "Folder",
+				"src": {
+					"$path": "src"
+				},
+				"tests": {
+					"$path": "tests"
+				}
+			}
+		}
+	}
+}

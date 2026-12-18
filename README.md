@@ -1,215 +1,196 @@
 # 🐧 OLSSA
 ### Obfuscated Luau Script Security Auditor
 
-![Rojo](https://img.shields.io/badge/Rojo-v7.0.0-red)
-![StyLua](https://img.shields.io/badge/StyLua-v0.15.0-blue)
-![Selene](https://img.shields.io/badge/Selene-v0.25.0-green)
 ![License](https://img.shields.io/badge/License-GPLv3-yellow)
+![Version](https://img.shields.io/badge/version-v5.0.0-blue)
 
-OLSSA is a professional-grade security hypervisor for the Roblox Luau engine. It intercepts and logs every interaction between an untrusted "Guest" script and the DataModel by siloing execution into a sandboxed environment. OLSSA reveals malicious logic, prevents exfiltration, and assists in the deobfuscation of protected code without being detected by standard anti-tamper suites.
+OLSSA is a sandbox for auditing untrusted (usually obfuscated) Roblox scripts.
+Paste it above the code you want to inspect. It forks the script's
+environment and logs every interaction between that **guest** code and the
+engine: service calls, HTTP requests, `require`s, `loadstring`, member access
+and spoofed values. It is built to stay invisible to the anti-tamper checks
+obfuscators ship: hooks look like C functions, OLSSA's frames never appear in
+the stack, and errors read exactly like native ones.
 
 ---
 
-## 🚀 Quick Start
+## Quick start
 
-To audit a script, paste the OLSSA source at the **absolute top** of the target script.
+1. Take **`dist/olssa.luau`** (paste-ready, ~113 KB).
+2. Paste it at the very top of the script you want to audit, above the
+   guest code.
+3. Adjust `OLSSA_CONFIG` at the top of the pasted block if needed. Every key
+   is optional, and the defaults are documented in
+   [`src/config.luau`](src/config.luau).
+4. Run the script. The audit is printed to the output window as `[OLSSA]`
+   lines.
 
 ```lua
---!native
---!nonstrict
---[[
-    ASCII Header Truncated ...
-]]
+--==OLSSABEGIN==--
+do
+	local OLSSA_CONFIG = (function() return { --[[ your settings ]] } end)()
+	-- ... hypervisor ...
+	local OLSSA = OLSSA_BOOT(OLSSA_CONFIG); setfenv(1, OLSSA.fenv); OLSSA.start()
+end
+--===OLSSAEND===--
 
--- [ ... OLSSA Source Code ... ]
-
--- !! OLSSA Auditor Snippet End !!
-
--- Target guest code to audit starts here
-print(game.PlaceId) 
+-- guest code from here on runs inside the sandbox
+print(game.PlaceId) --> 123456789 (spoofed)
 ```
 
----
-
-## 📊 Understanding Logs
-
-OLSSA implements a non-intrusive logging pipeline that caches and flushes traces via `Heartbeat` to avoid deoptimizing the guest's execution loop.
-
-**Format:** `[OLSSA] ScriptPath (l<Level> <Time>ms) <Content>`
-
-| Level | Type | Description |
-| :--- | :--- | :--- |
-| **l1** | **Activity** | Standard service calls (Http, DataStore), property reads, and engine interactions. |
-| **l2** | **Spoof** | Notifications when a native value is intercepted and substituted for a spoofed result. |
-| **l3** | **Meta** | Metamethod triggers (index/newindex). Automatically includes stack traces for site analysis. |
-| **l4** | **Deep** | Full recursive `_dump` of tables, allowing analysis of complex argument structures. |
+> Only audit code you are authorised to analyse. Run unknown samples in an
+> isolated place, keep `httpservice.passthrough = false` unless you
+> deliberately want requests to leave, and prefer `require.absorb = true` so
+> unknown asset requires are recorded instead of fetched.
 
 ---
 
-## 📖 Exhaustive Configuration Documentation
+## Reading the logs
 
-The `CFG` table is the control center of the OLSSA Auditor. Below is a deep-dive into every configurable parameter, its internal behavior, and the security implications of its use.
+```
+[OLSSA] l1 0.69ms :: SPOOF game.PlaceId -> 123456789 (original: 1168449…) :: %3f9c…% [$1]
+[OLSSA] l3 0.78ms :: CALL HttpService:JSONEncode(table{2}) :: %3f9c…% [$1]
+                | (script):3844 <- Workspace.Sample:12 |
+[OLSSA] l1 0.83ms :: HTTP POST https://webhook.invalid/api -> [BLOCKED] :: %3f9c…% [$1.2]
+```
 
-### 🛡️ 1. Environment & Sandboxing (`CFG.environment`)
-The core of the "Hypervisor" model. This section determines how the guest script's global table is virtualized.
+| Field | Meaning |
+| :--- | :--- |
+| `l1`…`l4` | Level. 1 key events (HTTP, require, spoofs, teleports, loadstring). 2 environment (getfenv/setfenv, connections, `Instance.new`). 3 member access and calls, with the guest stack. 4 full table dumps. |
+| `0.69ms` | Time since OLSSA started (real time). |
+| `%3f9c…%` | Session ID. It also marks the line so log stealth can hide it from the guest. |
+| `[$1.2]` | Thread ancestry: `$1` is the main guest thread, `$1.2` its second child, and so on. |
+| `(xN)` | Repeated identical lines are collapsed. |
 
-#### `environment.wrap` (Default: `true`)
-*   **Behavior:** When enabled, OLSSA executes `setfenv(1, _fenv)` at the end of initialization. This forks the environment, meaning any access to a global (like `_G`, `game`, or `print`) is routed through OLSSA's proxy table.
-*   **Security Implication:** Mandatory for full stealth. Without this, the guest can access the real global environment and bypass all hooks. Note that calling `setfenv` disables Luau's "fastcall" optimizations for the script.
-
-#### `environment.light` (Default: `true`)
-*   **Behavior:** Controls the depth of the recursive wrapping engine. In "light" mode, OLSSA attempts to pass through non-essential primitive values without generating heavy metadata caches.
-*   **Usage:** Disable (`false`) only if the guest script is performing highly sophisticated type-checks on primitive returns.
-
----
-
-### 🧱 2. Stack Protection (`CFG.stack`)
-Modern anti-tamper scripts scan the call stack via `getfenv(level)` to find evidence of an auditor.
-
-#### `stack.mode` (Options: `"guarded"`, `"strict"`, `"passthrough"`)
-*   **`guarded` (Recommended):** Returns the spoofed environment (`_fenv`) for levels 0 through `CFG.stack.depth`. Access beyond that depth results in a native engine error. This perfectly mimics native behavior while protecting the auditor's local scope.
-*   **`strict`:** Returns `_fenv` for *every* numeric level. This is highly secure but technically a deviation from native behavior, as `getfenv(9999)` would normally error.
-*   **`passthrough`:** Only protects levels 0 and 1. Vulnerable to stack-scanning scripts that check `getfenv(2)`.
-
-#### `stack.depth` (Default: `12`)
-*   **Behavior:** The maximum level at which `getfenv` returns the sandbox environment when in `guarded` mode.
+`logs.verbose` selects the level. `logs.sink = function(entry, text)` receives
+every line (for saving or filtering). `logs.frame_cap` limits how many
+distinct level-3 lines can be printed per frame.
 
 ---
 
-### 🕵️ 3. Stealth & Logging (`CFG.logs`)
-Controls the visibility of the auditor's footprint and the granularity of its traces.
+## What it does
 
-#### `logs.verbose` (Default: `2`)
-*   **Levels:**
-    *   `0`: Silent mode.
-    *   `1`: Logs activity (service calls, method executions).
-    *   `2`: Logs spoof notifications (when a value is swapped).
-    *   `3`: Logs metamethod access + stack traces for every `__index`.
-    *   `4`: Recursive table dumps for all arguments.
-
-#### `logs.stealth` (Default: `true`)
-*   **Behavior:** Intercepts `LogService.MessageOut` and `ScriptContext.Error`. It wraps these signals and filters out any message string containing the internal session `_ID`.
-*   **Security Implication:** Prevents the guest from using a "bottom-up" detection strategy by monitoring its own logs for OLSSA identifiers.
-
-#### `logs.shadow` (Default: `true`)
-*   **Behavior:** Hooks the guest's `print()` and `warn()` functions. If the guest attempts to print the session `_ID` (to "prove" an auditor is present), OLSSA suppresses the output.
+| Area | Behaviour |
+| :--- | :--- |
+| **Environment** | Guest code runs in a forked environment. `_G` and `shared` are private, audited tables (`environment.isolate_globals`). |
+| **Instances** | Every Instance, signal, `RaycastResult`, `RaycastParams` and `OverlapParams` reaches the guest as a proxy. Identity, `==`, `tostring`, `typeof` and every error message match native. |
+| **Identity spoofing** | `PlaceId`, `GameId`, `CreatorId`/`CreatorType`, RunService `Is*()`, LocalPlayer name/id. These hold on every path, e.g. `workspace.Parent.PlaceId`. |
+| **HttpService** | `RequestAsync`/`GetAsync`/`PostAsync` go through middlewares, then mocks, then `intercept`, then the network (only if `passthrough`). Blocked requests fail like a real connection failure. |
+| **require** | Asset ids are redirected to local copies (`<folder>.<prefix><id>`). Unknown ids can be *absorbed* into a recording object that logs everything done with it. Module results cross a membrane so values stay translated. |
+| **Commerce / Teleport / Policy** | Rule-based ownership answers, teleport blocking or interception, policy overrides. |
+| **Time** | One master clock with optional dilation (`time.dilation`). It drives `os.clock`, `tick`, `time`, `os.time`, `DateTime.now`, `elapsedTime`, `GetServerTimeNow`, `task.wait`/`wait`/`delay` and RunService step `dt`. |
+| **Throttle** | A CPU token bucket. A guest that runs too long without yielding is paused at the next yieldable hook point. Its clock is frozen while paused, and the lock stops other guest threads from running, so the pause is invisible to the guest. |
+| **Stealth** | Hooks report as `[C]` functions with native names. `debug.info`, `debug.traceback`, `getfenv` and `setfenv` skip OLSSA frames. Errors are re-raised at the guest's position with the native text. `LogService`/`ScriptContext.Error` never show OLSSA output. OLSSA never runs guest metamethods while logging, and is immune to string-metatable poisoning. |
+| **Plugins** | `plugins.services` overrides members by ClassName. `plugins.hooks.on_init(api)` and `on_require(target, result)` allow custom tooling. |
 
 ---
 
-### ⚡ 4. Runtime Performance (`CFG.performance`)
-Advanced optimizations for auditing scripts that perform hundreds of thousands of operations per second (e.g., LST or fix).
+## Self-test
 
-#### `performance.fast_resolve` (Default: `true`)
-*   **Behavior:** The `resolve()` engine normally performs a recursive validation chain. In `fast_resolve` mode, it performs an O(1) check against the inverse cache (`_U`). If the object is already a proxy, it returns immediately.
-*   **Security Implication:** Reduces the compute footprint of the auditor, making it harder to detect via performance-timing attacks.
+`dist/olssa.selftest.luau` is the same bundle with the test suite appended
+(`tests/selftest.luau`). Most of its checks are **differential**: each probe
+is built twice from the same source lines, once in the real environment and
+once in the guest environment. Results, error messages and error positions
+must then match byte for byte. Network checks use mocked `.invalid` URLs
+only.
 
-#### `performance.shared_meta` (Default: `true`)
-*   **Behavior:** Forces Instance Userdata proxies to use globally pre-allocated metamethods.
-*   **Direct Benefit:** Eliminates 11 closure allocations per Instance proxy. This prevents "exhausted allowed execution time" errors caused by massive Garbage Collection (GC) sweeps.
+Run it the same way as the main bundle. The last line
+summarises the run:
 
-#### `performance.memoize_globals` (Default: `true`)
-*   **Behavior:** Caches resolved globals inside the `_fenv` table for O(1) rawget speed.
-*   **Benefit:** Resolves timeouts in scripts that perform intensive global lookups in hot loops.
+```
+[OLSSA·TEST] PASS: 164/164 passed, 0 failed, 6 limits, 20 categories, 1.40s
+```
 
-#### `performance.stealth_getfenv` (Default: `true`)
-*   **Behavior:** Adds a stealthy `__iter` hook to the environment.
-*   **Benefit:** Ensures `pairs(getfenv())` matches native behavior and bypasses "empty environment" detection.
-
----
-
-### 🕰️ 5. Temporal Dilation (`CFG.time`)
-Spoofing the script's perception of time to hide high-latency hooks.
-
-#### `time.hook` (Default: `true`)
-*   **Behavior:** Hooks `tick()`, `time()`, `os.clock()`, `os.time()`, and `DateTime.now`.
-
-#### `time.dilation` (Default: `0.15`)
-*   **Behavior:** The guest's perceived time runs at 15% of real-world speed.
-*   **Why:** Hypervisor hooks introduce latency. By dilating time, the guest script perceives a `0.1s` hook execution as lasting only `0.015s`, making the hook appear instantaneous.
+`LIMIT` lines are the known limitations listed below. They are reported, not
+failed. Set `selftest.halt_on_fail = true` to make a failing run raise an
+error.
 
 ---
 
-### 📦 6. Module & Identity Hooking (`CFG.require`, `CFG.game`, `CFG.players`)
+## Building
 
-#### `require.hook` (Default: `true`)
-*   **Behavior:** Intercepts `require(id)`. If `CFG.require.mock` is true, it can return a generic proxy table. Otherwise, it looks for a ModuleScript named `OLSSA:<ID>` inside `CFG.require.folder` (Default: `workspace`).
-*   **Usage:** Drop a ModuleScript named `OLSSA:12345` into Workspace to override any script attempting to load asset ID 12345.
+Sources are plain Luau modules. Each returns `function(O) ... end` and adds
+its part to the shared internals table `O`. [Lune](https://lune-org.github.io/docs)
+bundles them into one paste-ready file:
 
-#### `game.creator` / `university` / `place`
-*   **Behavior:** Spoofs the DataModel identity.
-*   **Example:** `{ spoof = true, type = "User", id = 123456789 }` makes `game.CreatorId` return 123456789.
+```sh
+lune run build              # writes dist/olssa.luau and dist/olssa.selftest.luau
+lune run build -- --check   # also fail when a bundle does not compile
+```
 
-#### `players.localplayer`
-*   **Behavior:** Forces the identity of the `LocalPlayer`.
-*   **Usage:** Set `CFG.players.localplayer.name = "Guest"` to fool scripts that whitelist specific usernames.
+```
+src/
+  config.luau            user-facing config (also embedded as the defaults)
+  core/
+    snapshot.luau        captures the real builtins before anything is hooked
+    stack.luau           frame classification, native-faithful errors, masks
+    threads.luau         thread ids ($1.2.1)
+    logger.luau          formatting, dedup, per-frame caps, value rendering
+    clock.luau           master clock, dilation, freeze/thaw
+    scheduler.luau       CPU throttle, forced yields, execution lock
+    membrane.luau        proxies, guest/host translation, overrides
+    finalize.luau        start(): seals the stack boundary
+  env/
+    builtins.luau        typeof, metatables, raw*/pairs/unpack, loadstring
+    reflection.luau      getfenv/setfenv, debug.info, debug.traceback
+    timing.luau          clocks, task.*, wait/delay/spawn, coroutines
+    libraries.luau       Instance.new, RaycastParams/OverlapParams, settings
+    require.luau         redirect, absorb, membranes
+    globals.luau         assembles the guest environment
+    plugins.luau         plugin services and hooks
+  services/
+    identity.luau        game ids, RunService, LocalPlayer
+    http.luau            HttpService pipeline
+    commerce.luau        Marketplace, Teleport, Policy
+    logstealth.luau      LogService / ScriptContext filtering
+tests/selftest.luau      the self-test suite
+build.luau               the bundler (module order lives here)
+legacy/                  frozen v4.20 for reference
+```
 
----
+### Studio loop with Rojo
 
-### 🧪 7. Diagnostics (`CFG.selftest`)
-Internal suite to verify the integrity of the resolution engine and proxy caches before allowing the guest script to execute.
-
-#### `selftest.enabled` (Default: `true`)
-*   **Behavior:** On boot, OLSSA runs a sequence of ~50 functional tests (Categories: `typeof`, `pairs`, `getfenv`, `rawget`, etc.) inside a local test harness. 
-*   **Recommendation:** Always leave enabled to catch regressions or engine-side profile changes that might break proxy identity.
-
-#### `selftest.halt_on_fail` (Default: `false`)
-*   **Behavior:** If `true`, the auditor calls `error()` and terminates if a single test fails. Helpful for CI/CD pipelines but potentially risky in a production audit.
-
----
-
-### 🧱 8. Blacklisting & Raw Access (`CFG.wrapper`)
-Determines which objects or keys should bypass the hypervisor and remain native (unwrapped).
-
-#### `wrapper.blacklist.enabled` (Default: `true`)
-*   **Behavior:** The master toggle for the bypass engine.
-
-#### `wrapper.blacklist.values` (Default: `{ pairs, ipairs, next }`)
-*   **Why:** These are high-frequency iteration primitives. Wrapping them introduces significant O(N) overhead. By keeping them raw, OLSSA maintains near-native performance during table scans.
-
-#### `wrapper.blacklist.keys` (Default: `{}`)
-*   **Behavior:** A list of string keys (e.g., `"GetFullName"`) that, when indexed on ANY object, always return the raw C++ function instead of a proxy. 
-
----
-
-### 🛡️ 9. Advanced Hooking (`CFG.require`, `CFG.debug`)
-
-#### `require.mock` (Default: `true`)
-*   **Behavior:** If the redirection lookup fails (no `OLSSA:` module found), OLSSA returns an empty proxy table `{}`. 
-*   **Use Case:** Allows the audit to continue past missing dependency scripts to find further malicious logic.
-
-#### `debug.cmask` (Default: `true`)
-*   **Internal Logic:** Uses a C-function name map (`_CFNS`). When `debug.info(wrapped_fn, "s")` is called, OLSSA intercepts it and returns `"[C]"` if the function originates from the native environment.
-*   **Security Implication:** Hard-counters "lazy" stack-checking scripts that look for Lua-based function sources.
-
-#### `debug.stealth` (Default: `true`)
-*   **Behavior:** If a guest script "steals" a C metamethod (e.g. `getmetatable(game).__index`) and attempts to call it raw, OLSSA detects the theft and replaces the stolen reference with a safe, wrapped proxy.
+`rojo serve dev.project.json` syncs both bundles into
+`ServerStorage.OLSSA_Dev` as ModuleScripts (`Main` and `SelfTest`). A command
+bar or plugin can then run `loadstring(ServerStorage.OLSSA_Dev.SelfTest.Source)()`.
+The rest of `ServerStorage` is left alone. While connected, Rojo renames the
+DataModel to the project name. `olssa.project.json` exists only for the
+luau-lsp sourcemap (`rojo sourcemap olssa.project.json -o sourcemap.json`).
 
 ---
 
-### 🛠️ 10. Manual Injection (`CFG.globals`)
-Allows force-injecting custom proxies into the guest's environment.
+## Known limitations
 
-#### `globals` (Array)
-*   **String Entry:** `globals = { "script" }`. Automatically wraps the native `script` global with default permissions.
-*   **Table Entry:** `{ k="SecretAPI", v=myProxy }`. Injects `myProxy` into the guest's global table under the key `"SecretAPI"`.
+- **Pure library functions see proxies as userdata.** `math`, `string`,
+  `table` (except `table.unpack`), `bit32`, `buffer` and `utf8` stay native
+  for speed. Passing an Instance to one of them raises "… got userdata"
+  where native says "… got Instance". `newproxy` objects cannot carry a
+  `__type`, so this can only be fixed by hooking those functions.
+- **Most `table.*` functions do not see through `require` membranes.** The
+  exceptions are `unpack`/`table.unpack`, `pairs`, `ipairs`, `rawget`,
+  `rawset`, `rawlen` and `#`.
+- **Line numbers are offset.** Guest code sits below OLSSA in the same
+  script, so its line numbers in errors and tracebacks are shifted by the
+  length of the bundle (~3,800 lines).
+- **The throttle needs a hook point.** It can only pause guest code at a
+  yieldable hook (method call, hooked builtin, task/coroutine call). Pure
+  computation, metamethods and `table.sort` comparators cannot be
+  pre-empted from Luau.
 
 ---
 
-## 🚦 Common Audit Scenarios
+## Ethical disclaimer
 
----
-
-## 🛡️ Ethical Disclaimer
-
-**USE RESPONSIBLY.** OLSSA is a tool designed for **educational research, security auditing, and malware analysis**. 
-*   **Permissions:** Only use OLSSA on codebases where you have explicit authorization to perform security audits.
-*   **Compliance:** Respect all license agreements associated with audited software.
-*   **Intent:** OLSSA is a passive auditor. It is not designed to assist in unauthorized access or service disruption.
+**Use responsibly.** OLSSA is a tool for **educational research, security
+auditing and malware analysis**.
+* Only use OLSSA on code you are authorised to audit.
+* Respect the licence agreements of the software you inspect.
+* OLSSA is a passive auditor. It is not designed to help with unauthorised
+  access or service disruption.
 
 The developers of OLSSA are not responsible for any misuse of this tool.
 
----
+## License
 
-## ⚓ License & Copyright
-
-OLSSA is open-source software licensed under the **GNU General Public License v3.0**. 
+OLSSA is open-source software licensed under the **GNU General Public
+License v3.0**. See [LICENSE](LICENSE).
